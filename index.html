@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>日越翻訳</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: Roboto, "Segoe UI", system-ui, sans-serif; background: #f2f4f7; color: #111; padding: 6px 6px 76px; }
+  textarea, input { width: 100%; font: inherit; font-size: 18px; padding: 6px 8px; border: 1px solid #bbb; border-radius: 10px; background: #fff; }
+  button { font: inherit; font-size: 16px; padding: 8px; border: 0; border-radius: 10px; background: #dde3ec; color: #111; }
+  button:disabled { opacity: .4; }
+  .row { display: flex; gap: 6px; margin: 6px 0 0; }
+  .row > button { flex: 1; }
+  .primary { background: #1565c0; color: #fff; }
+  .card { background: #fff; border-radius: 10px; padding: 6px 8px; margin: 6px 0; }
+  .label { font-size: 13px; color: #666; }
+  .text { font-size: 22px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.3; min-height: 1.3em; margin-top: 2px; }
+  #back { font-size: 18px; }
+  #status { min-height: 1.4em; color: #b00020; font-size: 14px; }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 6px; padding: 6px 6px calc(6px + env(safe-area-inset-bottom)); background: #fff; border-top: 1px solid #ccc; }
+  #bar button { flex: 1; font-size: 18px; padding: 16px 6px; color: #fff; }
+  #micJa { background: #1565c0; }
+  #micVi { background: #c62828; }
+  #bar button.live { background: #2e7d32; }
+  .item { border-top: 1px solid #eee; padding: 8px 0; }
+  #big { position: fixed; inset: 0; z-index: 10; background: #fff; display: flex; align-items: center; justify-content: center; padding: 20px; font-size: 40px; text-align: center; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+
+<textarea id="src" rows="3" maxlength="1000" placeholder="日本語 / Tiếng Việt"></textarea>
+<div class="row">
+  <button id="clear">消去</button>
+  <button id="go" class="primary">翻訳 / Dịch</button>
+</div>
+<div id="status" role="status"></div>
+
+<div class="card">
+  <div class="label" id="outLabel">訳文</div>
+  <div class="text" id="out"></div>
+  <div class="row">
+    <button id="copy" disabled>コピー</button>
+    <button id="speak" disabled>読上げ</button>
+    <button id="show" disabled>大きく表示</button>
+    <button id="share" disabled>共有</button>
+  </div>
+</div>
+
+<div class="card">
+  <div class="label">逆翻訳(元の言語に戻した結果)</div>
+  <div class="text" id="back"></div>
+</div>
+
+<details class="card">
+  <summary>履歴(タップで呼び出し)</summary>
+  <div id="history"></div>
+</details>
+
+<details class="card" id="settings">
+  <summary>設定</summary>
+  <p class="label">Apps Script のウェブアプリURL</p>
+  <input id="url" type="url" autocomplete="off">
+  <p class="label">合言葉(Code.gs と同じもの)</p>
+  <input id="key" type="password" autocomplete="off">
+</details>
+
+<div id="bar">
+  <button id="micJa">🎤 日本語</button>
+  <button id="micVi" lang="vi">🎤 Tiếng Việt</button>
+</div>
+
+<div id="big" hidden></div>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const NAME = { ja: '日本語', vi: 'ベトナム語' };
+const VOICE = { ja: 'ja-JP', vi: 'vi-VN' };
+let result = null;   // { text, source, target, translated, back }
+let seq = 0;         // 古い応答を捨てるための通し番号
+let rec = null;
+
+// かな・漢字があれば日本語、それ以外はベトナム語とみなす
+const detect = t => /[぀-ヿ㐀-鿿ｦ-ﾟ]/.test(t) ? 'ja' : 'vi';
+
+function load(name, fallback) {
+  try { return JSON.parse(localStorage.getItem(name)) ?? fallback; } catch { return fallback; }
+}
+const store = (name, value) => localStorage.setItem(name, JSON.stringify(value));
+const status = msg => { $('status').textContent = msg; };
+
+// 空行を詰めて、改行は1つだけにする
+const squeeze = t => String(t).replace(/\s*[\r\n]\s*/g, '\n').trim();
+
+function render(r) {
+  if (r) r = { ...r, translated: squeeze(r.translated), back: squeeze(r.back) };
+  result = r;
+  $('out').textContent = r ? r.translated : '';
+  $('back').textContent = r ? r.back : '';
+  $('out').lang = $('big').lang = r ? r.target : 'ja';
+  $('back').lang = r ? r.source : 'ja';
+  $('outLabel').textContent = r ? `訳文(${NAME[r.source]} → ${NAME[r.target]})` : '訳文';
+  for (const id of ['copy', 'speak', 'show', 'share']) $(id).disabled = !r;
+}
+
+// 入力が変わったら、前の訳は消す(古い訳をコピーしないように)
+function reset() { seq++; render(null); status(''); }
+
+async function translate(source) {
+  const text = $('src').value.trim();
+  reset();
+  if (!text) return;
+  const url = $('url').value.trim();
+  if (!url) { $('settings').open = true; status('設定にURLと合言葉を入れてください'); return; }
+  source = source || detect(text);
+  const target = source === 'ja' ? 'vi' : 'ja';
+  const mine = seq;
+  status('翻訳中…');
+  try {
+    // Content-Type を text/plain にすると Apps Script へ事前確認なしで送れる
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ key: $('key').value, text, source, target }),
+      signal: AbortSignal.timeout(15000)
+    });
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    if (mine !== seq) return;
+    const r = { text, source, target, translated: data.translated, back: data.back };
+    render(r);
+    status('');
+    const rest = load('history', []).filter(h => h.text !== text);
+    store('history', [r, ...rest].slice(0, 30));
+    drawHistory();
+  } catch (e) {
+    if (mine === seq) status('翻訳できませんでした: ' + e.message);
+  }
+}
+
+function drawHistory() {
+  $('history').replaceChildren(...load('history', []).map(h => {
+    const d = document.createElement('div');
+    d.className = 'item';
+    d.textContent = h.text + ' → ' + h.translated;
+    d.onclick = () => { reset(); $('src').value = h.text; render(h); scrollTo(0, 0); };
+    return d;
+  }));
+}
+
+function listen(lang, button) {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { status('このブラウザは音声入力に対応していません'); return; }
+  if (rec) { rec.stop(); return; }   // もう一度押すと終了
+  speechSynthesis.cancel();
+  reset();
+  $('src').value = '';
+  const r = new SR();
+  let failed = false;
+  r.lang = VOICE[lang];
+  r.interimResults = true;
+  r.onresult = e => { $('src').value = Array.from(e.results, x => x[0].transcript).join(''); };
+  r.onerror = e => { failed = true; status('音声入力エラー: ' + e.error); };
+  r.onend = () => {
+    rec = null;
+    button.classList.remove('live');
+    if (!failed) translate(lang);
+  };
+  rec = r;
+  button.classList.add('live');
+  status('聞いています… / Đang nghe…');
+  r.start();
+}
+
+$('go').onclick = () => translate();
+$('clear').onclick = () => { $('src').value = ''; reset(); $('src').focus(); };
+$('src').oninput = reset;
+// Enter で翻訳、Shift+Enter で改行(漢字変換中の Enter は反応しない)
+$('src').onkeydown = e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); translate(); }
+};
+$('micJa').onclick = e => listen('ja', e.currentTarget);
+$('micVi').onclick = e => listen('vi', e.currentTarget);
+
+$('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText(result.translated); status('コピーしました'); }
+  catch { status('コピーできませんでした'); }
+};
+$('speak').onclick = () => {
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(result.translated);
+  u.lang = VOICE[result.target];
+  speechSynthesis.speak(u);
+};
+$('show').onclick = () => { $('big').textContent = result.translated; $('big').hidden = false; };
+$('big').onclick = () => { $('big').hidden = true; };
+$('share').onclick = async () => {
+  if (!navigator.share) { status('このブラウザは共有に対応していません'); return; }
+  try { await navigator.share({ text: result.translated }); } catch { /* 共有の取り消し */ }
+};
+
+for (const id of ['url', 'key']) {
+  $(id).value = load(id, '');
+  $(id).onchange = () => store(id, $(id).value.trim());
+}
+drawHistory();
+</script>
+</body>
+</html>
