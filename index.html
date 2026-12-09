@@ -118,13 +118,16 @@ async function translate(source) {
   const target = source === 'ja' ? 'vi' : 'ja';
   const mine = seq;
   status('翻訳中…');
+  // 15秒で打ち切る(AbortSignal.timeout は古いスマホのブラウザにないので使わない)
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 15000);
   try {
     // Content-Type を text/plain にすると Apps Script へ事前確認なしで送れる
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: JSON.stringify({ key: $('key').value, text, source, target }),
-      signal: AbortSignal.timeout(15000)
+      signal: abort.signal
     });
     const data = await res.json();
     if (data.error) throw new Error(data.error);
@@ -136,7 +139,9 @@ async function translate(source) {
     store('history', [r, ...rest].slice(0, 30));
     drawHistory();
   } catch (e) {
-    if (mine === seq) status('翻訳できませんでした: ' + e.message);
+    if (mine === seq) status('翻訳できませんでした: ' + (abort.signal.aborted ? '時間切れです。通信状態を確認してください' : e.message));
+  } finally {
+    clearTimeout(timer);
   }
 }
 
